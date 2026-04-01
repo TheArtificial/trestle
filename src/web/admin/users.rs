@@ -37,7 +37,6 @@ pub fn router() -> Router<AppState> {
             "/users/{id}/change_password",
             get(change_user_password_view).post(change_user_password_action),
         )
-        .route_with_tsr("/users/{id}/create_invite", post(create_invite_action))
         .route_with_tsr("/users/{id}/delete", post(delete_user_action))
 }
 
@@ -169,8 +168,6 @@ async fn view_user(
 
     let user_form: UserForm = user.into();
 
-    let invites = user::invites::db::by_user_id(&state.sqlx_pool, id).await?;
-
     web::render_template(
         state.template_env,
         "admin/users/view.html",
@@ -178,7 +175,6 @@ async fn view_user(
         context! {
             id,
             user => user_form,
-            invites,
         },
     )
     .await
@@ -353,22 +349,4 @@ pub async fn delete_user_action(
 
     // 303 redirect to users list
     Ok(Redirect::to("/admin/users/"))
-}
-
-pub async fn create_invite_action(
-    Path(id): Path<i32>,
-    State(state): State<AppState>,
-) -> Result<Redirect, CustomError> {
-    let code: String = {
-        use rand::Rng;
-        let mut rng = rand::rng();
-        const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
-        (0..24)
-            .map(|_| ALPHABET[rng.random_range(0..ALPHABET.len())] as char)
-            .collect()
-    };
-    user::invites::db::create(&state.sqlx_pool, id, &code).await?;
-
-    // 303 redirect to user detail page
-    Ok(Redirect::to(&format!("/admin/users/{}", id)))
 }

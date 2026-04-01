@@ -1,6 +1,5 @@
 pub mod db;
 pub mod email_settings;
-pub mod invites;
 
 use serde::Serialize;
 use sqlx::{PgPool, query_as};

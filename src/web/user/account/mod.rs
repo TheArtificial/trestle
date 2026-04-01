@@ -1,5 +1,4 @@
 // ROUTES: When modifying routes in this file, update /src/web/ROUTES.md
-use axum::extract::Query;
 use axum_login::login_required;
 use serde::{Deserialize, Serialize};
 
@@ -15,7 +14,7 @@ use validator::{Validate, ValidateArgs, ValidationError, ValidationErrors};
 
 use password_auth::generate_hash;
 
-use minijinja::{context, value::merge_maps};
+use minijinja::context;
 
 use std::sync::OnceLock;
 
@@ -75,8 +74,6 @@ pub use regex_alphanumeric as REGEX_ALPHANUMERIC;
 #[derive(Serialize, Deserialize, Validate)]
 #[validate(context = ValidateContext)]
 pub struct RegisterForm {
-    #[validate(custom(function = validate_invite_key))]
-    invite_key: String,
     #[validate(length(min = 4, max = 30))]
     #[validate(custom(function = validate_username_format))]
     #[validate(custom(function = validate_username_allowed))]
@@ -90,15 +87,6 @@ pub struct RegisterForm {
     password: String,
     #[validate(must_match(other = "password"))]
     password_check: String,
-}
-fn validate_invite_key(invite_key: &str) -> Result<(), ValidationError> {
-    static INVITE_RE: OnceLock<regex::Regex> = OnceLock::new();
-    let re = INVITE_RE
-        .get_or_init(|| regex::Regex::new(r"^[a-zA-Z0-9_-]{8,128}$").expect("invite key regex"));
-    if !re.is_match(invite_key) {
-        return Err(ValidationError::new("Invalid key"));
-    }
-    Ok(())
 }
 
 fn validate_username_format(username: &str) -> Result<(), ValidationError> {
@@ -135,52 +123,21 @@ fn validate_username_unique(
     })
 }
 
-#[derive(Deserialize)]
-struct RegisterQuery {
-    invite: Option<String>,
-}
 async fn register_view(
     State(state): State<AppState>,
-    Query(query): Query<RegisterQuery>,
     auth_session: AuthSession,
 ) -> Result<Response, CustomError> {
     if auth_session.user.is_some() {
         return Ok(Redirect::to("/").into_response());
     }
 
-    let mut template_context = context! {
-        pattern_invite => "^[a-zA-Z0-9_-]{8,128}$",
-        pattern_username => REGEX_ALPHANUMERIC().as_str(),
-    };
-
-    if let Some(invite_key) = query.invite {
-        if let Some(invite_record) = user::invites::db::check(&state.sqlx_pool, &invite_key).await?
-        {
-            let inviting_username = invite_record.inviting_username;
-            let inviting_display_name = invite_record.inviting_display_name;
-            template_context = merge_maps([
-                template_context,
-                context! {
-                    user => context! {
-                        invite_key => invite_key,
-                    },
-                    invite => context! {
-                        key => invite_key,
-                        username => inviting_username,
-                        display_name => inviting_display_name
-                    }
-                },
-            ]);
-        } else {
-            tracing::warn!("Invalid invite key in querystring: {}", invite_key);
-        }
-    }
-
     web::render_template(
         state.template_env,
         "account/register.html",
         auth_session,
-        template_context,
+        context! {
+            pattern_username => REGEX_ALPHANUMERIC().as_str(),
+        },
     )
     .await
 }
@@ -205,7 +162,6 @@ pub async fn register_action(
             "account/register.html",
             auth_session,
             context! {
-                pattern_invite => "^[a-zA-Z0-9_-]{8,128}$",
                 pattern_username => REGEX_ALPHANUMERIC().as_str(),
                 errors => form_validation_errors,
                 user => form,
@@ -213,64 +169,32 @@ pub async fn register_action(
         )
         .await
     } else {
-        // not using validator to check for invite, because we need to remove it
+        let new_user_id = user::db::create_user(
+            &state.sqlx_pool,
+            &form.email,
+            &form.username,
+            &form.display_name,
+            &generate_hash(form.password),
+        )
+        .await?;
 
-        if (user::invites::db::check(&state.sqlx_pool, &form.invite_key).await?).is_some() {
-            let tx = state.sqlx_pool.begin().await?;
+        let email_sent_to = email_settings::send_verify_email_for_user_id(
+            &state.sqlx_pool,
+            new_user_id,
+            &state.config,
+        )
+        .await?;
 
-            let new_user_id = user::db::create_user(
-                &state.sqlx_pool,
-                &form.email,
-                &form.username,
-                &form.display_name,
-                &generate_hash(form.password),
-            )
-            .await?;
-
-            user::invites::db::consume(&state.sqlx_pool, &form.invite_key, new_user_id).await?;
-
-            tx.commit().await?;
-
-            let sqlx_pool = state.sqlx_pool.clone();
-
-            // below mimics email::send_verify_email_for_user_idverify_email_action
-            let email_sent_to = email_settings::send_verify_email_for_user_id(
-                &sqlx_pool,
-                new_user_id,
-                &state.config,
-            )
-            .await?;
-
-            Ok(web::render_template(
-                state.template_env,
-                "settings/email/verify_sent.html",
-                auth_session,
-                context! {
+        Ok(web::render_template(
+            state.template_env,
+            "settings/email/verify_sent.html",
+            auth_session,
+            context! {
                 email_sent_to => email_sent_to
-                },
-            )
-            .await
-            .into_response())
-        } else {
-            let mut form_validation_errors = ValidationErrors::new();
-            form_validation_errors.add(
-                "invite_key",
-                ValidationError::new("This key isn't valid or has already been used"),
-            );
-            // again, this could be abstracted?
-            web::render_template(
-                state.template_env,
-                "account/register.html",
-                auth_session,
-                context! {
-                    pattern_invite => "^[a-zA-Z0-9_-]{8,128}$",
-                    pattern_username => REGEX_ALPHANUMERIC().as_str(),
-                    errors => form_validation_errors,
-                    user => form,
-                },
-            )
-            .await
-        }
+            },
+        )
+        .await
+        .into_response())
     }
 }
 
@@ -281,18 +205,6 @@ async fn view_account(
     let user_id = auth_session.user.clone().unwrap().id;
     let user = crate::core::user::user_by_id(&state.sqlx_pool, user_id).await?;
 
-    let invites = user::invites::db::by_user_id(&state.sqlx_pool, user_id).await?;
-    let invite_contexts: Vec<_> = invites
-        .iter()
-        .map(|invite| {
-            context! {
-                key => invite.code,
-                new_username => invite.new_username.as_deref().unwrap_or(""),
-                new_display_name => invite.new_display_name.as_deref().unwrap_or(""),
-            }
-        })
-        .collect();
-
     web::render_template(
         state.template_env,
         "account/view.html",
@@ -300,7 +212,6 @@ async fn view_account(
         context! {
             user => user,
             // premium_until => user.premium_until,
-            invites => invite_contexts,
         },
     )
     .await
